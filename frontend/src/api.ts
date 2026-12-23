@@ -13,7 +13,11 @@ export type Result={
  inference:{device_name:string;elapsed_s:number}
  tracks:Track[];frames:{time:number;hits:Hit[];plume:{pixels:number;coverage_pct:number;offset:number;length:number}}[]
 }
-export type Progress={status:string;progress:number;frames:number;error?:string}
+export type Progress=
+ | {status:'uploading'|'analysing'|'rendering';progress:number}
+ | {status:'queued'|'preparing'|'loading';progress?:undefined}
+type JobState={status:'receiving'|'queued'|'preparing'|'analysing'|'rendering'|'complete'|'failed';phase_progress:number|null;frames:number;error?:string}
+type Update=(value:Progress)=>void
 export type Review={result:Result;url:string;plume:Blob}
 export const fmt=(n:number,d=1)=>n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})
 export function clock(n:number,ms=true){
@@ -33,19 +37,112 @@ async function checked(res:Response){
  return res
 }
 
+// Upload completion and server acceptance are separate events on a cold GPU.
+function upload(base:string,file:File,settings:Settings,signal:AbortSignal,update:Update){
+ return new Promise<void>((resolve,reject)=>{
+  signal.throwIfAborted()
+  const xhr=new XMLHttpRequest()
+  const abort=()=>xhr.abort()
+  xhr.open('POST',base)
+  xhr.responseType='json'
+  xhr.setRequestHeader('X-UBMS','demo')
+  xhr.setRequestHeader('X-Options',JSON.stringify({...settings,...filters}))
+  xhr.upload.onprogress=event=>{
+   const total=event.lengthComputable?event.total:file.size
+   update({status:'uploading',progress:Math.min(1,event.loaded/total)})
+  }
+  xhr.upload.onload=()=>update({status:'preparing'})
+  xhr.onload=()=>{
+   if(xhr.status===202) resolve()
+   else reject(Error(xhr.response?.detail||'Upload failed. Please try again.'))
+  }
+  xhr.onerror=()=>reject(Error('Upload interrupted. Check your connection.'))
+  xhr.onabort=()=>reject(new DOMException('Upload cancelled','AbortError'))
+  xhr.onloadend=()=>signal.removeEventListener('abort',abort)
+  signal.addEventListener('abort',abort,{once:true})
+  xhr.send(file)
+ })
+}
+
+const reviewType='application/vnd.ubms.review'
+
+function showStage(state:JobState,update:Update){
+ const {status,phase_progress}=state
+ if(status==='analysing'||status==='rendering'){
+  if(status==='analysing'&&state.frames===0)update({status:'preparing'})
+  else if(phase_progress!=null)update({status,progress:phase_progress})
+ }else if(status==='queued'||status==='preparing')update({status})
+}
+
+type Bytes=Uint8Array<ArrayBuffer>
+
+// The final JSON line contains byte lengths for the three files that follow.
+// A network chunk can split a line or contain both a line and binary data.
+async function readReview(reader:ReadableStreamDefaultReader<Bytes>,first:Bytes,sizes:number[]){
+ if(sizes.length!==3||!sizes.every(n=>Number.isSafeInteger(n)&&n>0))throw Error('Invalid result sizes.')
+ const [videoEnd,maskSize,jsonSize]=sizes
+ const maskEnd=videoEnd+maskSize
+ const parts:BlobPart[]=[first]
+ for(;;){
+  const {done,value}=await reader.read()
+  if(done)break
+  parts.push(value)
+ }
+ const data=new Blob(parts)
+ if(data.size!==maskEnd+jsonSize)throw Error('Incomplete download.')
+ const result=JSON.parse(await data.slice(maskEnd).text()) as Result
+ return {result,url:URL.createObjectURL(data.slice(0,videoEnd,'video/mp4')),plume:data.slice(videoEnd,maskEnd,'application/zip')}
+}
+
+async function streamReview(base:string,signal:AbortSignal,update:Update):Promise<Review|undefined>{
+ const res=await fetch(base,{signal,headers:{Accept:reviewType}})
+ if(!res.ok||!res.body||!res.headers.get('Content-Type')?.startsWith(reviewType))return
+ const reader=res.body.getReader()
+ const decoder=new TextDecoder()
+ let partial=''
+ try{
+  for(;;){
+   const {done,value}=await reader.read()
+   if(done)return
+   let pos=0
+   while(pos<value.length){
+    const newline=value.indexOf(10,pos)
+    if(newline<0){
+     partial+=decoder.decode(value.subarray(pos),{stream:true})
+     break
+    }
+    const line=partial+decoder.decode(value.subarray(pos,newline))
+    partial=''
+    pos=newline+1
+    const state=JSON.parse(line) as JobState & {sizes?:number[]}
+    if(state.status==='failed')return
+    if(state.status==='complete'){
+     if(!state.sizes)return
+     update({status:'loading'})
+     return await readReview(reader,value.subarray(pos),state.sizes)
+    }
+    showStage(state,update)
+   }
+  }
+ }finally{await reader.cancel().catch(()=>{})}
+}
+
 // Never persist files, session URLs or job IDs in browser storage.
-export async function analyse(id:string,file:File,settings:Settings,signal:AbortSignal,update:(v:Progress)=>void):Promise<Review>{
+export async function analyse(id:string,file:File,settings:Settings,signal:AbortSignal,update:Update):Promise<Review>{
  const base='/api/jobs/'+id
  try{
-  await checked(await fetch(base,{method:'POST',headers:{'X-UBMS':'demo','X-Options':JSON.stringify({...settings,...filters})},body:file,signal}))
+  await upload(base,file,settings,signal,update)
+  const review=await streamReview(base,signal,update).catch(()=>{signal.throwIfAborted()})
+  if(review)return review
+  // A disrupted stream can resume via the original API. Never repeat the upload.
   for(;;){
-   const state:Progress=await (await checked(await fetch(base,{signal}))).json()
-   if(state.status==='failed')throw Error(state.error)
+   const state:JobState=await (await checked(await fetch(base,{signal}))).json()
+   if(state.status==='failed')throw Error(state.error||'Analysis failed.')
    if(state.status==='complete')break
-   update(state)
-   await new Promise(resolve=>setTimeout(resolve,600))
+   showStage(state,update)
+   await new Promise(resolve=>setTimeout(resolve,500))
   }
-  update({status:'receiving',progress:1,frames:0})
+  update({status:'loading'})
   const output=async(name:string)=>checked(await fetch(base+'/'+name,{signal}))
   const [video,plume,result]=await Promise.all([
    output('review.mp4').then(r=>r.blob()),

@@ -3,7 +3,9 @@ import io
 import csv
 import time
 from fractions import Fraction
+from itertools import islice
 import json
+import os
 import statistics
 from collections import defaultdict
 from contextlib import ExitStack
@@ -67,6 +69,7 @@ def inspect_video(path):
         if width<16 or height<16 or width*height>MAX_PIXELS or max(width,height)>4096:
             raise ValueError('Unsupported frame dimensions.')
         return dict(width=width,height=height,fps=round(fps_of(stream),5),duration=duration,
+                    frame_count=stream.frames or max(1,round(duration*fps_of(stream))),
                     codec=stream.codec_context.name)
 
 
@@ -163,13 +166,28 @@ def annotate(image, hits, scale, px_per_mm):
         cv2.putText(image,text,(left+4,top+14),cv2.FONT_HERSHEY_SIMPLEX,.43,color,1,cv2.LINE_AA)
 
 
-def analyse(source, opts: Options, progress):
+def analyse(source, opts: Options, progress, *, batch_size=None, engines=None):
     """Produce downloadable artifacts without writing media to the filesystem."""
+    # Benchmark calls specify the mode explicitly. Web clients cannot change it.
+    configured = batch_size is None
+    if configured:
+        batch_size = int(os.environ.get('UBMS_BATCH_SIZE', '1'))
+    if type(batch_size) is not int or not 1 <= batch_size <= 8:
+        raise ValueError('Batch size must be between 1 and 8.')
+    if configured and os.environ.get('UBMS_TENSORRT') == '1':
+        from .accelerator import load_prepared
+        engines = load_prepared(batch_size)
+    if engines is not None and engines.batch_size != batch_size:
+        raise ValueError('TensorRT engine and batch size do not match.')
     meta = inspect_video(source)
     started = time.perf_counter()
     net, info = load_detector(opts.exclude_divers)
+    if engines is not None and net.device == 'cpu':
+        raise RuntimeError('TensorRT requires a CUDA device.')
+    if batch_size > 1 or engines is not None:
+        info.update(batch_size=batch_size, runtime='TensorRT' if engines else 'PyTorch')
     try:
-        return _run(source, meta, opts, net, info, progress, started)
+        return _run(source, meta, opts, net, info, progress, started, batch_size, engines)
     finally:
         # Ultralytics caches its last frame and masks on the predictor.
         net.instances.model.predictor = None
@@ -177,7 +195,31 @@ def analyse(source, opts: Options, progress):
             net.person.predictor = None
 
 
-def _run(source, meta, opts, net, info, progress, started):
+def _detected_frames(source, meta, opts, net, progress, batch_size, engines):
+    iterator = frames(source)
+    index = 0
+    args = opts.minimum, opts.threshold, opts.plume_threshold
+    while chunk := list(islice(iterator, batch_size)):
+        progress('analysing', index, meta['frame_count'])
+        images = []
+        for _, frame in chunk:
+            if (frame.width, frame.height) != (meta['width'], meta['height']):
+                raise ValueError('The video resolution changes during playback.')
+            images.append(frame.to_ndarray(format='bgr24'))
+        if batch_size == 1 and engines is None:
+            outputs = [net.detect_layers(images[0], *args, exclude_reef=opts.exclude_reef)]
+        else:
+            outputs = net.detect_batch(images, *args, exclude_reef=opts.exclude_reef, engines=engines)
+        for j, ((t, frame), (hits, mask)) in enumerate(zip(chunk, outputs, strict=True)):
+            if j:
+                progress('analysing', index, meta['frame_count'])
+            yield index, t, frame, hits, mask
+            index += 1
+
+
+def _run(source, meta, opts, net, info, progress, started, batch_size, engines):
+    review_only = os.environ.get('UBMS_REVIEW_ONLY') == '1'
+    initial_counts = engines.counts() if engines is not None else None
     w,h = meta['width'],meta['height']
     scale = min(1.,1280/w,900/h)
     ow,oh = max(2,2*round(w*scale/2)),max(2,2*round(h*scale/2))
@@ -189,21 +231,16 @@ def _run(source, meta, opts, net, info, progress, started):
     observations, tracks_csv = io.StringIO(newline=''), io.StringIO(newline='')
     fields = ['sample_index','source_time_s','track_id','model_score','x_px','y_px','area_px2',
               'diameter_px','area_mm2','diameter_mm','model','origin','score_type']
-    table = csv.DictWriter(observations,fieldnames=fields)
-    table.writeheader()
+    if not review_only:
+        table = csv.DictWriter(observations,fieldnames=fields)
+        table.writeheader()
     series = defaultdict(list)
     separated = defaultdict(int)
     with ExitStack() as outer:
-        plumes = Plumes(outer,masks)
+        plumes = Plumes(outer,masks,packed=review_only)
         with ExitStack() as stack:
             write = add_stream(stack,review,ow,oh,rate)
-            for i,(t,frame) in enumerate(frames(source)):
-                progress(min(.79,.79*t/meta['duration']),i)
-                if (frame.width,frame.height)!=(w,h):
-                    raise ValueError('The video resolution changes during playback.')
-                bgr = frame.to_ndarray(format='bgr24')
-                hits,mask = net.detect_layers(bgr,opts.minimum,opts.threshold,opts.plume_threshold,
-                                              exclude_reef=opts.exclude_reef)
+            for i,t,frame,hits,mask in _detected_frames(source,meta,opts,net,progress,batch_size,engines):
                 tracker.step(i,hits)
                 for obj in hits:
                     counts[obj['track']] += 1
@@ -216,44 +253,69 @@ def _run(source, meta, opts, net, info, progress, started):
         if not timeline:
             raise ValueError('No decodable frames.')
         display = {}
-        review.seek(0)
+        analysed = time.perf_counter()
         with ExitStack() as stack:
-            reader = stack.enter_context(av.open(review,format='mp4'))
-            write = add_stream(stack,annotated,ow,oh,rate)
-            for i,(row,picture) in enumerate(zip(timeline,reader.decode(video=0),strict=True)):
-                progress(.8+.19*i/len(timeline),len(timeline))
+            # The web player draws the outlines, plume and labels itself. Only
+            # local exports need to decode the preview and encode a second MP4.
+            if not review_only:
+                review.seek(0)
+                reader = stack.enter_context(av.open(review,format='mp4'))
+                pictures = reader.decode(video=0)
+                write = add_stream(stack,annotated,ow,oh,rate)
+            for i,row in enumerate(timeline):
+                progress('rendering',i,len(timeline))
                 row['hits'] = [o for o in row['hits'] if counts[o['track']]>=opts.min_hits]
                 for obj in row['hits']:
                     tid = obj['track'] = display.setdefault(obj['track'],len(display)+1)
                     series[tid].append((i,obj['diameter']))
                     from_mask = obj['origin']!='yolo'
                     separated[tid] += int(from_mask)
-                    table.writerow(dict(sample_index=i,source_time_s=row['time'],model=NAME,
-                        origin=obj['origin'],score_type='mean_unet_probability' if from_mask else 'yolo_confidence',
-                        **projection(obj,opts.px_per_mm)))
-                image = picture.to_ndarray(format='bgr24')
+                    if not review_only:
+                        table.writerow(dict(sample_index=i,source_time_s=row['time'],model=NAME,
+                            origin=obj['origin'],score_type='mean_unet_probability' if from_mask else 'yolo_confidence',
+                            **projection(obj,opts.px_per_mm)))
+                if review_only:
+                    plumes.render(i,row)
+                    continue
+                image = next(pictures).to_ndarray(format='bgr24')
                 plumes.render(i,row,image)
                 annotate(image,row['hits'],np.array([ow/w,oh/h]),opts.px_per_mm)
                 encoded = av.VideoFrame.from_ndarray(image,format='bgr24')
                 encoded.pts,encoded.time_base = i,1/rate
                 write(encoded)
-            write()
-        coverage = plumes.finish(timeline)
+            if not review_only:
+                if next(pictures,None) is not None:
+                    raise ValueError('Unexpected extra review frame.')
+                write()
+        if not review_only:
+            coverage = plumes.finish(timeline)
     tracks = []
-    summary = csv.writer(tracks_csv)
-    summary.writerow(['track_id','first_time_s','last_time_s','hits','median_diameter_px',
-                      'median_diameter_mm','model','separated_hits'])
+    if not review_only:
+        summary = csv.writer(tracks_csv)
+        summary.writerow(['track_id','first_time_s','last_time_s','hits','median_diameter_px',
+                          'median_diameter_mm','model','separated_hits'])
     for tid,values in series.items():
         first,last = values[0][0],values[-1][0]
         median = round(statistics.median(v for _,v in values),3)
         tracks.append(dict(id=tid,count=len(values),first=first,last=last,median=median,separated_hits=separated[tid]))
-        summary.writerow([tid,timeline[first]['time'],timeline[last]['time'],len(values),median,
-                          round(median/opts.px_per_mm,6) if opts.px_per_mm else None,NAME,separated[tid]])
+        if not review_only:
+            summary.writerow([tid,timeline[first]['time'],timeline[last]['time'],len(values),median,
+                              round(median/opts.px_per_mm,6) if opts.px_per_mm else None,NAME,separated[tid]])
+    if engines is not None:
+        # Plans live across sessions. Report only this video's actual execution counts.
+        info['fp16_enabled'] = True
+        info['execution'] = {
+            name: {key: value - initial_counts[name][key] for key, value in counts.items()}
+            for name, counts in engines.counts().items()
+        }
+    info['finalize_s'] = round(time.perf_counter()-analysed,2)
     info['elapsed_s'] = round(time.perf_counter()-started,2)
     report = dict(model=NAME,inference=info,source='Video',width=w,height=h,review_fps=float(rate),
                   options=dict(detector='hybrid-v51',step=1,**opts.model_dump()),tracks=tracks,frames=timeline)
-    return {'review.mp4':review.getvalue(),'annotated.mp4':annotated.getvalue(),
-            'results.json':json.dumps(report,separators=(',',':'),allow_nan=False).encode(),
-            'tracks.csv':tracks_csv.getvalue().encode(),'measurements.csv':observations.getvalue().encode(),
-            'plume.zip':masks.getvalue(),'plume.csv':coverage}
+    files = {'review.mp4':review.getvalue(), 'plume.zip':masks.getvalue(),
+             'results.json':json.dumps(report,separators=(',',':'),allow_nan=False).encode()}
+    if not review_only:
+        files.update({'annotated.mp4':annotated.getvalue(),'plume.csv':coverage,
+                      'tracks.csv':tracks_csv.getvalue().encode(),'measurements.csv':observations.getvalue().encode()})
+    return files
 

@@ -8,7 +8,7 @@ import cv2 as cv
 import numpy as np
 import torch
 
-from .unet import predict_pixels
+from .unet import predict_pixels, predict_batch
 from .detectors import mask_hit
 from .exclusions import disk, equipment
 from .separation import separate_bubbles
@@ -16,11 +16,18 @@ from .separation import separate_bubbles
 
 def diver_guard(image, model, device):
     """Protect people and nearby gear without relying on training footage IDs or Studio caches."""
+    return _guard(image, _people(image, model, device)[0])
+
+
+def _people(images, model, device, predictor=None):
+    return model.predict(source=images, predictor=predictor, classes=[0], conf=.16, imgsz=896, device=device,
+                         half=device!='cpu', retina_masks=True, save=False, verbose=False, max_det=12)
+
+
+def _guard(image, result):
     h, w = image.shape[:2]
     side = min(908, w)
     size = side, max(1, round(h*side/w))
-    result = model.predict(source=image, classes=[0], conf=.16, imgsz=896, device=device,
-                           half=device!='cpu', retina_masks=True, save=False, verbose=False, max_det=12)[0]
     if result.masks is None:
         return None
     people = np.zeros(size[::-1], np.uint8)
@@ -84,18 +91,46 @@ class Hybrid:
     @torch.inference_mode()
     def detect_layers(self, bgr, minimum, threshold, plume_threshold, exclude_reef=False):
         guard = diver_guard(bgr, self.person, self.device) if self.person is not None else None
+        instances = self.instances.instances(bgr,threshold)
+        return self._combine(bgr, guard, instances, minimum, plume_threshold, exclude_reef)
+
+    @torch.inference_mode()
+    def detect_batch(self, images, minimum, threshold, plume_threshold, exclude_reef=False, engines=None):
+        """Batch neural inference only. Keep mask geometry and temporal processing frame-local."""
+        if not images or any(im.shape != images[0].shape for im in images):
+            raise ValueError('Expected a non-empty batch of equally sized frames.')
+        if self.person is not None:
+            people = _people(images, self.person, self.device, engines.person if engines else None)
+            guards = [_guard(im, res) for im, res in zip(images, people, strict=True)]
+        else:
+            guards = [None] * len(images)
+        results = self.instances.predict(images, threshold, engines.bubble if engines else None)
+        probs = predict_batch(self.unet, images, engines.unet if engines else None)
+        return [self._combine(im, guard, self.instances.unpack(res, im), minimum,
+                              plume_threshold, exclude_reef, prob)
+                for im, guard, res, prob in zip(images, guards, results, probs, strict=True)]
+
+    def _combine(self, bgr, guard, instances, minimum, plume_threshold, exclude_reef, probability=None):
         blocked = guard.copy() if guard is not None else np.zeros(bgr.shape[:2], np.uint8)
         hits = []
-        for mask, score in self.instances.instances(bgr,threshold):
-            hit = mask_hit(mask,score,minimum)
+        for mask, score in instances:
+            # Bound the entire instance, including disconnected parts. Keep coordinates
+            # in source pixels while measuring and compositing only its occupied region.
+            x,y,w,h = cv.boundingRect(mask)
+            if not w or not h:
+                continue
+            region = np.s_[y:y+h,x:x+w]
+            part = mask[region]
+            hit = mask_hit(part,score,minimum,offset=(x,y))
             if hit is None:
                 continue
-            if guard is not None and cv.countNonZero(cv.bitwise_and(guard,mask)) >= .35*hit['area']:
+            if guard is not None and cv.countNonZero(cv.bitwise_and(guard[region],part)) >= .35*hit['area']:
                 continue
             hit['origin'] = 'yolo'
-            cv.bitwise_or(blocked,mask,dst=blocked)
+            cv.bitwise_or(blocked[region],part,dst=blocked[region])
             hits.append(hit)
-        probability = predict_pixels(self.unet,bgr)
+        if probability is None:
+            probability = predict_pixels(self.unet,bgr)
         if not np.isfinite(probability).all():
             raise ValueError('Non-finite U-Net output.')
         mask = np.uint8(probability>=plume_threshold)*255
@@ -119,15 +154,26 @@ def encode(mask):
 class Plumes:
     """Hold compressed masks in memory until the tracker has decided which instances survive."""
 
-    def __init__(self, stack, archive):
+    def __init__(self, stack, archive, *, packed=False):
         self.masks = deque()
+        self.packed = packed
         self.archive = stack.enter_context(ZipFile(archive,'w',compression=ZIP_STORED))
 
     def spool(self, mask):
-        self.masks.append(encode(mask))
+        # The cloud container can hold the entire clip at one bit per pixel.
+        # Keep PNG staging for lower-memory local deployments.
+        if self.packed:
+            self.masks.append((np.packbits(mask), mask.shape))
+        else:
+            self.masks.append(encode(mask))
 
-    def render(self, index, row, image):
-        mask = cv.imdecode(np.frombuffer(self.masks.popleft(),np.uint8),cv.IMREAD_GRAYSCALE)
+    def render(self, index, row, image=None):
+        if self.packed:
+            bits, (h,w) = self.masks.popleft()
+            mask = np.unpackbits(bits,count=h*w).reshape(h,w)
+            mask *= 255
+        else:
+            mask = cv.imdecode(np.frombuffer(self.masks.popleft(),np.uint8),cv.IMREAD_GRAYSCALE)
         if mask is None:
             raise ValueError('Missing plume mask.')
         # Only remove outlines that will be displayed. A rejected short track may still be plume.
@@ -143,7 +189,7 @@ class Plumes:
         start = self.archive.fp.tell()-len(blob)
         row['plume'] = dict(pixels=count, coverage_pct=round(100*count/mask.size,6), file=name,
                             offset=start, length=len(blob))
-        if count:
+        if image is not None and count:
             h,w = image.shape[:2]
             alpha = cv.resize(mask,(w,h),interpolation=cv.INTER_AREA).astype(np.float32)[:,:,None]*(.72/255.)
             image[:] = image*(1-alpha) + np.array([161,31,255],np.float32)*alpha

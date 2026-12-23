@@ -1,0 +1,21 @@
+{
+  "name": "ubms-demo",
+  "main": "cloud/worker.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "ubms.faridsharby.dev", "custom_domain": true }],
+  "assets": {
+    "directory": "./frontend/dist",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "vars": {
+    "DEMO_END": "2027-02-01T00:00:00+08:00"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "GATE", "class_name": "DemoGate" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DemoGate"] }],
+  "observability": { "enabled": false }
+}

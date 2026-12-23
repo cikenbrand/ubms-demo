@@ -1,5 +1,6 @@
 """In-memory API regression checks. No recordings or network service required."""
 import csv
+from contextlib import ExitStack
 import io
 import json
 from fractions import Fraction
@@ -15,8 +16,9 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from backend import main
-from backend.analysis import Options, analyse
-from backend.hybrid import reef_support
+from backend.analysis import Options, analyse, add_stream
+from backend.detectors import mask_hit
+from backend.hybrid import Hybrid, Plumes, reef_support
 
 KEY = 'b'*32
 URL = '/api/jobs/'+KEY
@@ -47,6 +49,40 @@ class SessionTests(unittest.TestCase):
 
     def tearDown(self):
         self.client.__exit__(None,None,None)
+
+    def test_cloud_processing_deadline(self):
+        job = main.Job(source=b'video')
+        def delayed(source, options, notify):
+            notify('analysing',1,10)
+            self.fail('The deadline should stop inference at the next frame')
+        with patch.object(main,'PROCESS_SECONDS',120), patch.object(main,'analyse',delayed), \
+                patch.object(main.time,'monotonic',side_effect=[0,0,121]):
+            main.process(job,Options())
+        self.assertEqual(job.status,'failed')
+        self.assertIn('time limit',job.error)
+        self.assertEqual(job.source,b'')
+        self.assertEqual(job.files,{})
+
+    def test_progress_stream_and_polling(self):
+        def fake(source,options,notify):
+            notify('analysing',2,4)
+            time.sleep(.25)
+            notify('rendering',1,4)
+            time.sleep(.25)
+            return {}
+        with patch('backend.main.analyse',fake):
+            self.assertEqual(self.client.post(URL,content=clip()).status_code,202)
+            result=self.client.get(URL,headers={'Accept':'application/x-ndjson'})
+        self.assertEqual(result.headers['content-type'],'application/x-ndjson')
+        states=[json.loads(line) for line in result.text.splitlines()]
+        self.assertIn(('analysing',.5),[(s['status'],s['phase_progress']) for s in states])
+        self.assertIn(('rendering',.25),[(s['status'],s['phase_progress']) for s in states])
+        self.assertEqual(states[-1]['status'],'complete')
+        self.assertEqual(self.client.get(URL).json(),states[-1])
+        self.assertEqual(states[-1]['progress'],1)
+        self.assertEqual(states[-1]['phase_progress'],1)
+        self.client.post(URL+'/close')
+        self.assertEqual(self.client.get(URL,headers={'Accept':'application/x-ndjson'}).status_code,404)
 
     def wait(self):
         for _ in range(400):
@@ -86,6 +122,12 @@ class SessionTests(unittest.TestCase):
             self.assertIn('no-store',result.headers['Cache-Control'])
             return result.content
         report=json.loads(get('results.json'))
+        bundle=self.client.get(URL,headers={'Accept':main.REVIEW_STREAM})
+        self.assertEqual(bundle.headers['content-type'],main.REVIEW_STREAM)
+        header,tail=bundle.content.split(b'\n',1)
+        files=[get(name) for name in main.REVIEW_FILES]
+        self.assertEqual(json.loads(header)['sizes'],list(map(len,files)))
+        self.assertEqual(tail,b''.join(files))
         self.assertIs(report['options']['exclude_hud'],False)
         for key in ('exclude_divers','exclude_reef'):
             self.assertIs(report['options'][key],True)
@@ -121,14 +163,127 @@ class SessionTests(unittest.TestCase):
 
         with patch('backend.analysis.load_detector',return_value=(EdgeBubbles(),{})):
             output=analyse(clip(),Options(),lambda *_:None)
+        with patch.dict('os.environ',UBMS_REVIEW_ONLY='1'), \
+             patch('backend.analysis.load_detector',return_value=(EdgeBubbles(),{})), \
+             patch('backend.analysis.add_stream',wraps=add_stream) as encoder, \
+             patch('backend.analysis.annotate',side_effect=AssertionError('Unused cloud export')):
+            cloud=analyse(clip(),Options(),lambda *_:None)
+        self.assertEqual(encoder.call_count,1)
+        self.assertEqual(set(cloud),{'review.mp4','results.json','plume.zip'})
+        self.assertEqual(cloud['review.mp4'],output['review.mp4'])
         report=json.loads(output['results.json'])
+        cloud_report=json.loads(cloud['results.json'])
+        for field in ('frames','tracks','options','review_fps'):
+            self.assertEqual(cloud_report[field],report[field])
         self.assertEqual(len(report['tracks']),len(centres))
         with ZipFile(io.BytesIO(output['plume.zip'])) as masks:
             for frame in report['frames']:
                 self.assertCountEqual([(h['x'],h['y']) for h in frame['hits']],centres)
                 data=masks.read(frame['plume']['file'])
+                offset=frame['plume']['offset']
+                self.assertEqual(data,cloud['plume.zip'][offset:offset+len(data)])
                 mask=cv.imdecode(np.frombuffer(data,np.uint8),cv.IMREAD_GRAYSCALE)
                 self.assertTrue(np.all(mask[[0,-1],:]==255))
+
+    def test_batched_order_tail_progress_and_limits(self):
+        sizes = []
+        class BatchNet:
+            person = None
+            instances = type('Detector', (), {'model': type('Model', (), {'predictor': None})()})()
+            def detect_batch(self, images, *args, **kwargs):
+                sizes.append(len(images))
+                return [([], np.uint8(im[:, :, 0] > 200) * 255) for im in images]
+            def detect_layers(self, im, *args, **kwargs):
+                return [], np.uint8(im[:, :, 0] > 200) * 255
+
+        source = clip()
+        updates = []
+        with patch('backend.analysis.load_detector', return_value=(BatchNet(), {})):
+            expected = analyse(source, Options(), lambda *_: None)
+            got = analyse(source, Options(), lambda *event: updates.append(event), batch_size=3)
+            self.assertEqual(sizes, [3, 1])
+            self.assertEqual(updates, [(p, i, 4) for p in ('analysing', 'rendering') for i in range(4)])
+            self.assertEqual(json.loads(got['results.json'])['frames'], json.loads(expected['results.json'])['frames'])
+            self.assertEqual(got['review.mp4'], expected['review.mp4'])
+            for size in [0, 9, True, 1.5]:
+                with self.assertRaises(ValueError):
+                    analyse(source, Options(), lambda *_: None, batch_size=size)
+            with patch.object(BatchNet, 'detect_batch', return_value=[]), self.assertRaises(ValueError):
+                analyse(source, Options(), lambda *_: None, batch_size=4)
+
+    def test_engine_counters_exclude_previous_sessions(self):
+        class Plans:
+            batch_size = 8
+            total = 17
+            def counts(self):
+                return dict(unet=dict(accelerated=self.total, fallback=0),
+                            bubble=dict(accelerated=8, fallback=self.total-8))
+        class Net:
+            device = 'cuda:0'
+            person = None
+            instances = type('Detector', (), {'model': type('Model', (), {'predictor': None})()})()
+            def detect_batch(self, images, *args, engines, **kwargs):
+                engines.total += len(images)
+                return [([], np.zeros(im.shape[:2], np.uint8)) for im in images]
+
+        with patch.dict('os.environ', UBMS_REVIEW_ONLY='1', UBMS_BATCH_SIZE='8', UBMS_TENSORRT='1'), \
+             patch('backend.accelerator.load_prepared', return_value=Plans()), \
+             patch('backend.analysis.load_detector', return_value=(Net(), {})):
+            for _ in range(2):
+                output = analyse(clip(), Options(), lambda *_: None)
+                info = json.loads(output['results.json'])['inference']
+                self.assertEqual(info['runtime'], 'TensorRT')
+                self.assertTrue(info['fp16_enabled'])
+                self.assertEqual(info['batch_size'], 8)
+                self.assertEqual(info['execution']['unet'], dict(accelerated=4, fallback=0))
+                self.assertEqual(info['execution']['bubble'], dict(accelerated=0, fallback=4))
+
+    def test_real_cpu_batch(self):
+        with patch.dict('os.environ', UBMS_DEVICE='cpu', UBMS_REVIEW_ONLY='1', UBMS_BATCH_SIZE='3'):
+            output = analyse(clip(), Options(), lambda *_: None)
+        result = json.loads(output['results.json'])
+        self.assertEqual(result['inference']['batch_size'], 3)
+        self.assertEqual(result['inference']['runtime'], 'PyTorch')
+        self.assertEqual(len(result['frames']), 4)
+        self.assertEqual([row['time'] for row in result['frames']], [0, .1, .2, .3])
+        self.assertEqual(len(ZipFile(io.BytesIO(output['plume.zip'])).namelist()), 4)
+
+    def test_packed_plume_matches_png_staging(self):
+        # Both dimensions are odd so the last byte includes padding bits.
+        source=np.random.default_rng(47).integers(0,2,size=(145,273),dtype=np.uint8)*255
+        expected=source.copy()
+        expected[2:11,3:18]=0
+        for packed in (False,True):
+            buf=io.BytesIO()
+            row={'hits':[{'outline':[[3,2],[17,2],[17,10],[3,10]]}]}
+            with ExitStack() as stack:
+                plumes=Plumes(stack,buf,packed=packed)
+                plumes.spool(source)
+                plumes.render(0,row)
+            with ZipFile(buf) as archive:
+                data=archive.read(row['plume']['file'])
+            out=cv.imdecode(np.frombuffer(data,np.uint8),cv.IMREAD_GRAYSCALE)
+            np.testing.assert_array_equal(out,expected)
+            self.assertEqual(row['plume']['pixels'],cv.countNonZero(expected))
+
+    def test_cropped_instances_preserve_global_geometry_and_guard(self):
+        shape=(145,273)
+        mask=np.zeros(shape,np.uint8)
+        cv.ellipse(mask,(152,101),(17,12),32,0,360,1,-1)
+        cv.circle(mask,(152,101),3,0,-1)
+        mask[-5:,-12:]=1
+        guard=np.zeros(shape,np.uint8)
+        guard[:50,240:]=1
+        expected=mask_hit(mask,.9,18)
+        expected['origin']='yolo'
+        detector=type('Detector',(),{'instances':lambda *_:[(mask,.9),(guard,.95),(np.zeros_like(mask),.8)]})()
+        hybrid=Hybrid(detector,None,object(),'cpu')
+        with patch('backend.hybrid.diver_guard',return_value=guard), \
+             patch('backend.hybrid.predict_pixels',return_value=np.zeros(shape,np.float32)), \
+             patch('backend.hybrid.separate_bubbles',return_value=[]) as separate:
+            hits,_=hybrid.detect_layers(np.zeros((*shape,3),np.uint8),18,.5,.5)
+        self.assertEqual(hits,[expected])
+        np.testing.assert_array_equal(separate.call_args.args[2],mask|guard)
 
     def test_disconnected_client(self):
         old=main.Job(source=b'source',files={'result':b'processed'},seen=time.monotonic()-main.TTL-1)
@@ -145,7 +300,7 @@ class SessionTests(unittest.TestCase):
             started.set()
             try:
                 for _ in range(200):
-                    notify(.3,1)
+                    notify('analysing',1,3)
                     time.sleep(.01)
             finally:
                 stopped.set()
@@ -181,8 +336,10 @@ class SessionTests(unittest.TestCase):
 
     def test_real_cpu_models(self):
         # The fixture exercises inference. Artificial circles are not reference labels.
+        updates=[]
         with patch.dict('os.environ',UBMS_DEVICE='cpu'):
-            output=analyse(clip(),Options(),lambda *_:None)
+            output=analyse(clip(),Options(),lambda *event:updates.append(event))
+        self.assertEqual(updates,[(phase,i,4) for phase in ('analysing','rendering') for i in range(4)])
         result=json.loads(output['results.json'])
         self.assertEqual(len(result['frames']),4)
         self.assertEqual(result['inference']['device'],'cpu')

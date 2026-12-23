@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react'
+import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {ChevronDown,Ruler,TriangleAlert} from 'lucide-react'
 import {analyse,closeJob,defaults,type Recording,type Progress,type Review,type Settings,type Track} from './api'
@@ -10,7 +10,38 @@ import './style.css'
 
 type Source=Recording & {file:File}
 type Notice={title:string;message:string}
-const phases:Record<string,string>={uploading:'Uploading video',queued:'Waiting for analysis',analysing:'Detecting and tracking',rendering:'Preparing measurements',receiving:'Loading results'}
+const phases:Record<Progress['status'],string>={
+ uploading:'Uploading video',preparing:'Preparing GPU',queued:'Waiting for analysis',
+ analysing:'Detecting and tracking',rendering:'Preparing measurements',loading:'Loading results'
+}
+
+function ProgressIndicator({state,device}:{state:Progress;device:string}){
+ // A small file can finish in one browser event. Paint completion briefly
+ // while the next phase runs, without delaying requests or the Stop button.
+ const previous=useRef(state.status)
+ const [finished,setFinished]=useState<Progress['status']>()
+ useLayoutEffect(()=>{
+  const last=previous.current
+  previous.current=state.status
+  if(last!==state.status&&(last==='uploading'||last==='analysing'||last==='rendering')){
+   setFinished(last)
+   const timer=setTimeout(()=>setFinished(undefined),240)
+   return ()=>clearTimeout(timer)
+  }
+  setFinished(undefined)
+ },[state.status])
+ const stage=finished??state.status
+ const label=stage==='preparing'&&device==='CPU'?'Preparing model':phases[stage]
+ const percent=finished?100:state.progress===undefined?undefined:Math.floor(state.progress*100)
+ return <>
+  <div className="row progress"><span role="status">{label}</span>
+   {percent!==undefined&&<span className="push" aria-hidden="true">{percent}%</span>}
+  </div>
+  <div className="meter" role="progressbar" aria-label={label} aria-valuenow={percent}>
+   <span key={stage} style={percent===undefined?undefined:{width:percent+'%'}}/>
+  </div>
+ </>
+}
 
 function VideoNotice({notice,dismiss,choose}:{notice:Notice;dismiss:()=>void;choose:()=>void}){
  const ref=useRef<HTMLDialogElement>(null)
@@ -100,7 +131,7 @@ function App(){
   const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')
   const abort=new AbortController()
   current.current={id,abort}
-  report({status:'uploading',progress:0,frames:0})
+  report({status:'uploading',progress:0})
   try{
    const value=await analyse(id,source.file,config,abort.signal,state=>{if(current.current?.id===id)report(state)})
    if(current.current?.id===id){setReview(value);setAt(0);select(null)}
@@ -152,8 +183,8 @@ function App(){
       </div>
      </fieldset>
      <div className="run">
-      {progress?<><div className="row progress" role="status">{phases[progress.status]}<span className="push">{Math.floor(progress.progress*100)}%</span></div>
-       <progress value={progress.progress} max={1}/><button type="button" className="button" onClick={cancel}>Stop</button></>:
+      {progress?<><ProgressIndicator state={progress} device={device}/>
+       <button type="button" className="button" onClick={cancel}>Stop</button></>:
        <button type="submit" className="button primary" disabled={!source||device==='offline'}>Start</button>}
      </div>
      <details className="more" onInvalidCapture={e=>{e.currentTarget.open=true}}>

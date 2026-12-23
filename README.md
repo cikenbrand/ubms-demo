@@ -82,6 +82,8 @@ The checks generate a short fixture in memory. They cover expiry, cancellation, 
 
 ## Scope
 
-This build serves a local demo, bound to loopback by Compose. It has no public login or cloud configuration. For remote hosting, protect both the web app and the API, disable media caching and keep each job on the same worker.
+Compose binds to loopback and runs without a password. Keep that port private.
+The optional hosted build uses a separate login and access limits described in
+[Cloud deployment](cloud/README.md).
 
 [Third-party software and model notes](THIRD_PARTY.md)

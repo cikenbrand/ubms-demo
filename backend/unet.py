@@ -57,15 +57,26 @@ def load_unet(path=WEIGHTS, device="cpu"):
 @torch.inference_mode()
 def predict_pixels(model, bgr):
     """Return a probability per original pixel. Apply the saved cutoff after interpolation."""
+    return predict_batch(model, [bgr])[0]
+
+
+@torch.inference_mode()
+def predict_batch(model, images, engine=None):
+    """Letterbox equal-size frames together and restore each probability map before thresholding."""
+    bgr = images[0]
     h, w = bgr.shape[:2]
     scale = SIZE / max(w, h)
     sw, sh = max(1, round(w*scale)), max(1, round(h*scale))
     x, y = (SIZE-sw)//2, (SIZE-sh)//2
-    canvas = np.full((SIZE, SIZE, 3), 114, np.uint8)
+    canvas = np.full((len(images), SIZE, SIZE, 3), 114, np.uint8)
     area = np.s_[y:y+sh,x:x+sw]
     interp = cv.INTER_AREA if scale < 1 else cv.INTER_LINEAR
-    canvas[area] = cv.cvtColor(cv.resize(bgr, (sw, sh), interpolation=interp), cv.COLOR_BGR2RGB)
+    for i, image in enumerate(images):
+        if image.shape != bgr.shape:
+            raise ValueError('U-Net requires equal dimensions within a batch.')
+        canvas[i][area] = cv.cvtColor(cv.resize(image, (sw, sh), interpolation=interp), cv.COLOR_BGR2RGB)
     device = next(model.parameters()).device
-    tensor = torch.from_numpy(canvas).to(device).permute(2,0,1).unsqueeze(0).float().div_(255)
-    prob = model(tensor)[0].float().sigmoid().cpu().numpy()
-    return cv.resize(prob[area], (w,h), interpolation=cv.INTER_LINEAR)
+    tensor = torch.from_numpy(canvas).to(device).permute(0,3,1,2).float().div_(255)
+    logits = model(tensor) if engine is None else engine(tensor)[0]
+    probs = logits.float().sigmoid().cpu().numpy()
+    return [cv.resize(prob[area], (w,h), interpolation=cv.INTER_LINEAR) for prob in probs]

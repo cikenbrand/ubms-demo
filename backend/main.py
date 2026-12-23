@@ -1,5 +1,6 @@
 """One process, one inference worker. All job state and media are volatile."""
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -10,7 +11,7 @@ import threading
 import time
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response, JSONResponse
+from fastapi.responses import Response, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -20,8 +21,11 @@ from .detectors import NAME, ROOT, device_name
 
 WEB = ROOT / 'frontend/dist'
 TTL = 90
-MAX_JOBS = 3
+MAX_JOBS = int(os.environ.get('UBMS_MAX_JOBS','3'))
+PROCESS_SECONDS = int(os.environ.get('UBMS_PROCESS_SECONDS','0'))
 TYPES = {'mp4':'video/mp4','json':'application/json','zip':'application/zip','csv':'text/csv'}
+REVIEW_STREAM = 'application/vnd.ubms.review'
+REVIEW_FILES = ('review.mp4','plume.zip','results.json')
 log = logging.getLogger('uvicorn.error')
 
 
@@ -29,6 +33,7 @@ log = logging.getLogger('uvicorn.error')
 class Job:
     status: str = 'receiving'
     progress: float = 0
+    phase_progress: float | None = None
     frames: int = 0
     seen: float = field(default_factory=time.monotonic)
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -42,20 +47,32 @@ class Stopped(Exception):
 
 
 def process(job, options):
-    def notify(progress, frames):
+    started = time.monotonic()
+    def notify(phase, done, total):
         if job.cancel.is_set():
             raise Stopped
-        job.frames = frames
-        job.progress = progress
-        job.status = 'rendering' if progress>=.8 else 'analysing'
+        if PROCESS_SECONDS and time.monotonic()-started >= PROCESS_SECONDS:
+            raise ValueError('Processing time limit reached. Try a shorter clip.')
+        if phase=='preparing':
+            job.status = phase
+            return
+        # Video metadata can underestimate the final frame count. Only mark
+        # a phase complete once the next phase starts.
+        fraction = min(.9999, done/total)
+        job.frames = done if phase=='analysing' else total
+        job.phase_progress = fraction
+        # Preserve overall progress for clients using the JSON polling API.
+        job.progress = .8*fraction if phase=='analysing' else .8+.2*fraction
+        job.status = phase
 
     try:
-        notify(0,0)
+        notify('preparing',0,0)
         source,job.source = job.source,b''
         output = analyse(source,options,notify)
         if not job.cancel.is_set():
             job.files = output
             job.progress = 1
+            job.phase_progress = 1
             job.status = 'complete'
     except Stopped:
         pass
@@ -172,10 +189,49 @@ async def submit(key:str,request:Request):
         raise
 
 
+def snapshot(job):
+    return dict(status=job.status,progress=job.progress,phase_progress=job.phase_progress,
+                frames=job.frames,error=job.error)
+
+
+async def updates(job, include_review=False):
+    # A connected viewer keeps the job alive. Send a heartbeat while the model
+    # is loading and stop on completion, cancellation or client disconnect.
+    previous = None
+    sent = 0
+    while not job.cancel.is_set():
+        now = time.monotonic()
+        state = snapshot(job)
+        if include_review and state['status']=='complete':
+            # Frame the binary tail with a final JSON line. Keep all three
+            # downloads on the container holding this job's in-memory files.
+            files = [job.files[name] for name in REVIEW_FILES]
+            state['sizes'] = [len(data) for data in files]
+            yield json.dumps(state)+'\n'
+            for data in files:
+                for offset in range(0,len(data),256*1024):
+                    if job.cancel.is_set():
+                        return
+                    job.seen = time.monotonic()
+                    yield data[offset:offset+256*1024]
+            return
+        if state!=previous or now-sent>=5:
+            job.seen = sent = now
+            yield json.dumps(state)+'\n'
+            previous = state
+        if state['status'] in ('complete','failed'):
+            return
+        await asyncio.sleep(.1)
+
+
 @app.get('/api/jobs/{key}')
-async def progress(key:str):
+async def progress(key:str,request:Request):
     job = get_job(key)
-    return dict(status=job.status,progress=job.progress,frames=job.frames,error=job.error)
+    if request.headers.get('accept')==REVIEW_STREAM:
+        return StreamingResponse(updates(job,include_review=True),media_type=REVIEW_STREAM)
+    if request.headers.get('accept')=='application/x-ndjson':
+        return StreamingResponse(updates(job),media_type='application/x-ndjson')
+    return snapshot(job)
 
 
 @app.post('/api/jobs/{key}/close',status_code=204)

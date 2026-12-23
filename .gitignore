@@ -1,5 +1,7 @@
 # Local configuration and generated files
 .env
+.wrangler/
+.dev.vars*
 .env.*
 !.env.example
 *.pem
@@ -18,6 +20,10 @@ __pycache__/
 runtime/
 Ultralytics/
 runs/
+models/plans/
+*.engine
+*.plan
+*.onnx
 .DS_Store
 Thumbs.db
 

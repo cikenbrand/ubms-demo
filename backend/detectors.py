@@ -53,19 +53,21 @@ def load_detector(exclude_divers):
     return net,info
 
 
-def mask_hit(mask, score, minimum):
+def mask_hit(mask, score, minimum, offset=(0,0)):
     """Measure the full binary instance, including disjoint parts and excluding holes."""
     moments = cv2.moments(mask, binaryImage=True)
     area = int(moments['m00'])
     diameter = 2 * math.sqrt(area / math.pi)
     if not area or diameter < minimum:
         return None
-    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE, offset=offset)
     rings = [c.reshape(-1, 2).tolist() for c in sorted(contours, key=cv2.contourArea, reverse=True)
              if len(c) >= 3]
     if not rings:
         return None
-    hit = dict(x=round(moments['m10']/area, 2), y=round(moments['m01']/area, 2),
+    # Translate the integer pixel sums before division to preserve centroid rounding.
+    hit = dict(x=round((moments['m10']+offset[0]*area)/area, 2),
+               y=round((moments['m01']+offset[1]*area)/area, 2),
                diameter=round(diameter, 3), area=area, score=round(score, 4), outline=rings[0])
     if len(rings) > 1:
         hit['extra_outlines'] = rings[1:]
@@ -82,16 +84,23 @@ class Segmenter:
 
     @torch.inference_mode()
     def instances(self, bgr, threshold):
+        return self.unpack(self.predict(bgr, threshold)[0], bgr)
+
+    @torch.inference_mode()
+    def predict(self, images, threshold, predictor=None):
         try:
-            result = self.model.predict(
-                source=bgr, device=self.device, half=self.device != 'cpu',
+            return self.model.predict(
+                source=images, predictor=predictor, device=self.device, half=self.device != 'cpu',
                 imgsz=IMAGE_SIZE, conf=threshold, iou=NMS_IOU, max_det=MAX_DET,
                 rect=True, retina_masks=True, augment=False, verbose=False, save=False,
-            )[0]
+            )
         except torch.cuda.OutOfMemoryError as exc:
             raise ValueError('GPU memory full. Try CPU mode.') from exc
         except Exception as exc:
             raise ValueError('YOLO11n-seg inference failed. Check the detector runtime.') from exc
+
+    @staticmethod
+    def unpack(result, bgr):
         if result.masks is None:
             return []
         if tuple(result.masks.data.shape[1:]) != bgr.shape[:2]:
