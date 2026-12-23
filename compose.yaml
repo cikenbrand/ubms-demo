@@ -1,0 +1,15 @@
+services:
+  demo:
+    build:
+      context: .
+      args:
+        TORCH_CHANNEL: cpu
+    ports:
+      - "127.0.0.1:${UBMS_PORT:-8080}:8080"
+    environment:
+      UBMS_DEVICE: cpu
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=256m
+    init: true
+    stop_grace_period: 20s

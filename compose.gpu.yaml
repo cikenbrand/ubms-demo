@@ -1,0 +1,14 @@
+services:
+  demo:
+    build:
+      args:
+        TORCH_CHANNEL: cu128
+    environment:
+      UBMS_DEVICE: auto
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

@@ -1,0 +1,197 @@
+"""One process, one inference worker. All job state and media are volatile."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+import logging
+import os
+import re
+import threading
+import time
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import Response, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .analysis import MAX_BYTES, Options, analyse
+from .detectors import NAME, ROOT, device_name
+
+WEB = ROOT / 'frontend/dist'
+TTL = 90
+MAX_JOBS = 3
+TYPES = {'mp4':'video/mp4','json':'application/json','zip':'application/zip','csv':'text/csv'}
+log = logging.getLogger('uvicorn.error')
+
+
+@dataclass
+class Job:
+    status: str = 'receiving'
+    progress: float = 0
+    frames: int = 0
+    seen: float = field(default_factory=time.monotonic)
+    cancel: threading.Event = field(default_factory=threading.Event)
+    files: dict = field(default_factory=dict)
+    error: str = ''
+    source: bytes = b''
+
+
+class Stopped(Exception):
+    pass
+
+
+def process(job, options):
+    def notify(progress, frames):
+        if job.cancel.is_set():
+            raise Stopped
+        job.frames = frames
+        job.progress = progress
+        job.status = 'rendering' if progress>=.8 else 'analysing'
+
+    try:
+        notify(0,0)
+        source,job.source = job.source,b''
+        output = analyse(source,options,notify)
+        if not job.cancel.is_set():
+            job.files = output
+            job.progress = 1
+            job.status = 'complete'
+    except Stopped:
+        pass
+    except ValueError as exc:
+        job.error = str(exc)
+        job.status = 'failed'
+    except Exception as exc:
+        log.warning('Analysis failed (%s)',type(exc).__name__)
+        job.error = 'Unable to process this video. Try a shorter H.264 MP4 clip.'
+        job.status = 'failed'
+    finally:
+        job.source = b''
+        if job.cancel.is_set():
+            job.files.clear()
+
+
+def discard(jobs,key):
+    job = jobs.pop(key,None)
+    if job:
+        job.cancel.set()
+        job.source = b''
+        job.files.clear()
+
+
+def expire(jobs):
+    for key,job in list(jobs.items()):
+        if time.monotonic()-job.seen>TTL:
+            discard(jobs,key)
+
+
+async def reap(jobs):
+    while True:
+        await asyncio.sleep(3)
+        expire(jobs)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.jobs = {}
+    pool = app.state.pool = ThreadPoolExecutor(max_workers=1)
+    task = asyncio.create_task(reap(app.state.jobs))
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        for key in list(app.state.jobs):
+            discard(app.state.jobs,key)
+        pool.shutdown(wait=True,cancel_futures=True)
+
+
+app = FastAPI(title='UBMS Demo',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+app.add_middleware(TrustedHostMiddleware,allowed_hosts=['localhost','127.0.0.1','testserver',
+    *filter(None,os.environ.get('UBMS_HOSTS','').split(','))])
+
+
+@app.middleware('http')
+async def session_headers(request, call_next):
+    if request.url.path.startswith('/api/') and request.headers.get('sec-fetch-site')=='cross-site':
+        return JSONResponse({'detail':'Use the same origin.'},status_code=403)
+    response = await call_next(request)
+    response.headers['Cache-Control'] = 'private, no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
+def get_job(key):
+    job = app.state.jobs.get(key)
+    if not job:
+        raise HTTPException(404,'This session ended. Upload the video again.')
+    job.seen = time.monotonic()
+    return job
+
+
+@app.get('/api/health')
+async def health():
+    return dict(model=NAME,device='GPU' if device_name()!='cpu' else 'CPU')
+
+
+@app.post('/api/jobs/{key}',status_code=202)
+async def submit(key:str,request:Request):
+    if not re.fullmatch('[a-f0-9]{32}',key) or request.headers.get('x-ubms')!='demo':
+        raise HTTPException(400,'Invalid upload request.')
+    try:
+        options = Options.model_validate_json(request.headers.get('x-options','{}'))
+    except ValidationError:
+        raise HTTPException(422,'Check the analysis settings.')
+    jobs = app.state.jobs
+    if key in jobs:
+        raise HTTPException(409,'This analysis has already started.')
+    if len(jobs)>=MAX_JOBS:
+        raise HTTPException(429,'The analysis queue is full. Please try again shortly.')
+    job = jobs[key] = Job()
+    try:
+        buf = bytearray()
+        async for chunk in request.stream():
+            if job.cancel.is_set():
+                raise HTTPException(410,'Upload cancelled.')
+            if len(buf)+len(chunk)>MAX_BYTES:
+                raise HTTPException(413,'Choose a video up to 50 MB.')
+            job.seen = time.monotonic()
+            buf.extend(chunk)
+        if len(buf)<16:
+            raise HTTPException(422,'Empty or incomplete file.')
+        job.source = bytes(buf)
+        job.status = 'queued'
+        app.state.pool.submit(process,job,options)
+        return {'accepted':True}
+    except BaseException:
+        discard(jobs,key)
+        raise
+
+
+@app.get('/api/jobs/{key}')
+async def progress(key:str):
+    job = get_job(key)
+    return dict(status=job.status,progress=job.progress,frames=job.frames,error=job.error)
+
+
+@app.post('/api/jobs/{key}/close',status_code=204)
+async def close(key:str):
+    # Idempotent for explicit cancel, the final download and pagehide beacons.
+    discard(app.state.jobs,key)
+    return Response(status_code=204)
+
+
+@app.get('/api/jobs/{key}/{filename}')
+async def artifact(key:str,filename:str):
+    job = get_job(key)
+    if job.status!='complete' or filename not in job.files:
+        raise HTTPException(404,'Output unavailable.')
+    return Response(job.files[filename],media_type=TYPES[filename.split('.')[-1]])
+
+
+if WEB.is_dir():
+    app.mount('/',StaticFiles(directory=WEB,html=True))

@@ -1,0 +1,12 @@
+# Install the PyTorch CPU or CUDA wheels first (see Dockerfile).
+torch==2.8.0
+torchvision==0.23.0
+av==17.0.0
+fastapi==0.136.0
+numpy==2.4.4
+opencv-python==4.11.0.86
+scipy==1.17.1
+ultralytics==8.3.221
+ultralytics-thop==2.0.17
+polars==1.31.0
+uvicorn==0.45.0
