@@ -1,93 +1,86 @@
-import {useEffect,useId,useState,useRef} from 'react'
+import {useLayoutEffect,useRef,useState} from 'react'
 import type {Result} from './api'
-type Paint={outline:boolean;fill:number;color:string}
 
-// Each stored ZIP entry is a complete PNG. Decode a small window of masks
-// from the private in-memory archive while the review is open.
-const chunkSize=24
-type WindowChunk={urls:string[];failed?:boolean}
+type Mask=Result['frames'][number]['plume']
+// OpenCV writes opaque 1-bit grayscale PNGs. Insert a PNG tRNS chunk after
+// IHDR to make black transparent before decoding. The last 4 bytes are the
+// CRC of "tRNS" and the two-byte grayscale sample 0.
+const transparentBlack=new Uint8Array([0,0,0,2,116,82,78,83,0,0,0x76,0x93,0xcd,0x38])
 
-function pngSource(png:Blob){
- return new Promise<string>((resolve,reject)=>{
-  const reader=new FileReader()
-  reader.onload=()=>resolve(String(reader.result))
-  reader.onerror=()=>reject(reader.error)
-  reader.readAsDataURL(png)
- })
+async function decode(archive:Blob,p:Mask){
+ const bytes=new Uint8Array(await archive.slice(p.offset,p.offset+p.length).arrayBuffer())
+ if(bytes.length!==p.length||bytes[24]!==1||bytes[25]!==0)throw Error('Invalid binary mask')
+ const png=new Blob([bytes.subarray(0,33),transparentBlack,bytes.subarray(33)],{type:'image/png'})
+ if(typeof createImageBitmap==='function')return createImageBitmap(png)
+ const image=new Image()
+ const url=URL.createObjectURL(png)
+ try{
+  image.src=url
+  await image.decode()
+  return image
+ }finally{URL.revokeObjectURL(url)}
 }
 
-export function PlumeLayer({archive,frames,at,paint}:{
- archive:Blob;frames:Result['frames'];at:number;paint:Paint
+type Decoded=ImageBitmap|HTMLImageElement|null
+export function PlumeLayer({archive,frames,at}:{
+ archive:Blob;frames:Result['frames'];at:number
 }){
- const edge=useId()
- const [cache,setCache]=useState<Map<number,WindowChunk>>(new Map())
- const advance=useRef<((id:number)=>void)|undefined>(undefined)
- const block=Math.floor(at/chunkSize)
- useEffect(()=>{
-  const chunk=Math.floor(at/chunkSize)
-  const pending=new Map<number,AbortController>()
-  const ready=new Map<number,WindowChunk>()
-  let disposed=false
-  function remove(id:number){
-   pending.get(id)?.abort()
-   pending.delete(id)
-   ready.delete(id)
-  }
-  async function load(id:number){
-   const part=frames.slice(id*chunkSize,(id+1)*chunkSize)
-   if(!part.length||pending.has(id)||ready.has(id))return
-   const cancel=new AbortController()
-   pending.set(id,cancel)
-   try{
-    const first=part[0].plume!,last=part[part.length-1].plume!
-    const end=last.offset+last.length
-    const bytes=archive.slice(first.offset,end)
-    if(bytes.size!==end-first.offset)throw Error('Incomplete mask range')
-    if(disposed||cancel.signal.aborted)return
-    const urls=await Promise.all(part.map(frame=>{
-     const p=frame.plume!
-     const start=p.offset-first.offset
-     return pngSource(bytes.slice(start,start+p.length,'image/png'))
-    }))
-    if(disposed||cancel.signal.aborted)return
-    ready.set(id,{urls})
-   }catch{
-    if(disposed||cancel.signal.aborted)return
-    ready.set(id,{urls:[],failed:true})
-   }
-   pending.delete(id)
-   setCache(new Map(ready))
-  }
-  function move(id:number){
-   for(const k of [...pending.keys(),...ready.keys()]){
-    if(k<id-1||k>id+1)remove(k)
-   }
-   setCache(new Map(ready))
-   void load(id)
-   if((id+1)*chunkSize<frames.length)void load(id+1)
-  }
-  move(chunk)
-  advance.current=move
+ const canvas=useRef<HTMLCanvasElement>(null)
+ const cache=useRef(new Map<number,Promise<Decoded>>())
+ const [failed,setFailed]=useState(false)
+ useLayoutEffect(()=>{
+  const entries=cache.current
   return ()=>{
-   disposed=true
-   for(const k of [...pending.keys(),...ready.keys()])remove(k)
-   advance.current=undefined
+   for(const promise of entries.values())release(promise)
+   entries.clear()
   }
  },[archive,frames])
- useEffect(()=>{advance.current?.(block)},[block])
- const part=cache.get(block)
- const url=part?.urls[at%chunkSize]
- if(part?.failed)return <span className="plume-error" role="alert">Plume mask unavailable</span>
- if(!url||!frames[at].plume?.pixels)return null
- // Draw the rim inside the mask. Expanding it would merge small nearby specks.
- return <div className="plume-layer" aria-hidden="true" style={{filter:paint.outline?'url(#'+edge+')':undefined}}>
-  {paint.outline&&<svg><defs>
-   <filter id={edge} x="0" y="0" width="100%" height="100%" colorInterpolationFilters="sRGB">
-    <feMorphology in="SourceGraphic" operator="erode" radius="1" result="inner"/>
-    <feComposite in="SourceGraphic" in2="inner" operator="arithmetic" k2="1" k3={paint.fill-1}/>
-   </filter>
-  </defs></svg>}
-  <div className="plume-mask" data-sample={at}
-    style={{maskImage:'url("'+url+'")',backgroundColor:paint.color,opacity:paint.outline?1:paint.fill}}/>
- </div>
+ useLayoutEffect(()=>{
+  const target=canvas.current!
+  const ctx=target.getContext('2d')
+  if(!ctx)return
+  let current=true
+  const entries=cache.current
+  for(const [index,promise] of entries){
+   if(index<at||index>at+2){
+    entries.delete(index)
+    release(promise)
+   }
+  }
+  // Only decode the current mask and two frames ahead, even on long clips.
+  for(let i=at;i<=at+2;i++){
+   const p=frames[i]?.plume
+   if(p?.pixels&&!entries.has(i))entries.set(i,decode(archive,p).catch(()=>null))
+  }
+  ctx.clearRect(0,0,target.width,target.height)
+  delete target.dataset.sample
+  const pending=entries.get(at)
+  if(!pending){
+   setFailed(false)
+   target.dataset.sample=String(at)
+   return
+  }
+  void pending.then(image=>{
+   if(!current)return
+   setFailed(!image)
+   if(!image)return
+   if(target.width!==image.width)target.width=image.width
+   if(target.height!==image.height)target.height=image.height
+   ctx.drawImage(image,0,0)
+   ctx.globalCompositeOperation='source-in'
+   ctx.fillStyle='#ff48a1'
+   ctx.fillRect(0,0,target.width,target.height)
+   ctx.globalCompositeOperation='source-over'
+   target.dataset.sample=String(at)
+  })
+  return ()=>{current=false}
+ },[archive,frames,at])
+ return <>
+  <canvas ref={canvas} className="plume-mask" aria-hidden="true"/>
+  {failed&&<span className="plume-error" role="alert">Plume mask unavailable</span>}
+ </>
+}
+
+function release(promise:Promise<Decoded>){
+ void promise.then(image=>{if(image&&'close' in image)image.close()})
 }

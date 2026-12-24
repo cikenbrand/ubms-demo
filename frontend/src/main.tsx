@@ -1,4 +1,4 @@
-import {useEffect,useLayoutEffect,useRef,useState} from 'react'
+import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {ChevronDown,Ruler,TriangleAlert} from 'lucide-react'
 import {analyse,closeJob,defaults,type Recording,type Progress,type Review,type Settings,type Track} from './api'
@@ -141,11 +141,11 @@ function App(){
   video.current.currentTime=index/review.result.review_fps
   setAt(index)
  }
- function focus(track:Track){
+ const focus=useCallback((track:Track)=>{
   select(track.id)
   seek(track.first)
   video.current?.closest('.player')?.scrollIntoView({block:'nearest'})
- }
+ },[review])
  useEffect(()=>{
   if(review)video.current?.closest('.player')?.scrollIntoView({block:'nearest'})
  },[review])

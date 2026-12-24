@@ -19,7 +19,11 @@ export type Progress=
 type JobState={status:'receiving'|'queued'|'preparing'|'analysing'|'rendering'|'complete'|'failed';phase_progress:number|null;frames:number;error?:string}
 type Update=(value:Progress)=>void
 export type Review={result:Result;url:string;plume:Blob}
-export const fmt=(n:number,d=1)=>n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})
+const formats=new Map<number,Intl.NumberFormat>()
+export function fmt(n:number,d=1){
+ if(!formats.has(d))formats.set(d,new Intl.NumberFormat('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}))
+ return formats.get(d)!.format(n)
+}
 export function clock(n:number,ms=true){
  const v=Math.max(0,Math.round(n*1000))
  const pad=(v:number)=>String(v).padStart(2,'0')
