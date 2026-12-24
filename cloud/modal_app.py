@@ -25,7 +25,9 @@ for name in ("ubms-bubble-v4.pt", "ubms-unet-v51.pt", "yolo11n-seg.pt"):
     image = image.add_local_file(root / "models" / name, "/root/models/" + name, copy=True)
 image = image.run_commands(
     f"cd /root && python -m backend.accelerator --batch-size {BATCH_SIZE}", gpu=GPU
-).env({"UBMS_BATCH_SIZE": str(BATCH_SIZE), "UBMS_TENSORRT": "1"})
+)
+# Override the build image deadline for serving. Keep the cached GPU plans.
+image = image.env({"UBMS_BATCH_SIZE": str(BATCH_SIZE), "UBMS_TENSORRT": "1", "UBMS_PROCESS_SECONDS": "0"})
 for module in ("analysis", "tracker", "main"):
     image = image.add_local_file(root / "backend" / f"{module}.py", f"/root/backend/{module}.py")
 

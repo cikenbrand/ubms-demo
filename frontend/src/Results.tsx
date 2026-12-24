@@ -45,7 +45,7 @@ export function Results({review,at,selected,focus,seek}:Props){
    <div className="graph" title="Seek to frame" onClick={e=>{const r=e.currentTarget.getBoundingClientRect();seek(Math.round((e.clientX-r.left)/r.width*(frames.length-1)))}}>
     <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
      <path d={useMemo(()=>{
-      const max=Math.max(1,...frames.map(f=>f.hits.length))
+      const max=frames.reduce((peak,f)=>Math.max(peak,f.hits.length),1)
       return 'M0 100L'+frames.map((f,i)=>[i*1000/Math.max(1,frames.length-1),98-f.hits.length*94/max].join(' ')).join('L')+'L1000 100'
      },[frames])} stroke="var(--accent)" strokeWidth="1.35" vectorEffect="non-scaling-stroke" fill="var(--soft)" fillOpacity=".72"/>
      <line x1={at*1000/Math.max(1,frames.length-1)} x2={at*1000/Math.max(1,frames.length-1)} y1={0} y2={100} stroke="var(--ink)" strokeWidth="2" vectorEffect="non-scaling-stroke"/>

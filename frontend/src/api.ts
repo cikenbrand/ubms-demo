@@ -38,8 +38,14 @@ async function checked(res:Response){
 }
 
 // Upload completion and server acceptance are separate events on a cold GPU.
-function upload(base:string,file:File,settings:Settings,signal:AbortSignal,update:Update){
- return new Promise<void>((resolve,reject)=>{
+async function upload(base:string,file:File,settings:Settings,signal:AbortSignal,update:Update){
+ // Keep each request small enough for the proxy. No limit on the number of parts.
+ const chunkSize=16*1024**2
+ for(let offset=0;offset<file.size;offset+=chunkSize){
+  const end=Math.min(file.size,offset+chunkSize)
+  await sendPart(offset,end)
+ }
+ function sendPart(offset:number,end:number){return new Promise<void>((resolve,reject)=>{
   signal.throwIfAborted()
   const xhr=new XMLHttpRequest()
   const abort=()=>xhr.abort()
@@ -47,21 +53,30 @@ function upload(base:string,file:File,settings:Settings,signal:AbortSignal,updat
   xhr.responseType='json'
   xhr.setRequestHeader('X-UBMS','demo')
   xhr.setRequestHeader('X-Options',JSON.stringify({...settings,...filters}))
-  xhr.upload.onprogress=event=>{
-   const total=event.lengthComputable?event.total:file.size
-   update({status:'uploading',progress:Math.min(1,event.loaded/total)})
+  if(file.size>chunkSize){
+   xhr.setRequestHeader('X-Upload-Offset',String(offset))
+   xhr.setRequestHeader('X-Upload-Total',String(file.size))
   }
-  xhr.upload.onload=()=>update({status:'preparing'})
+  xhr.upload.onprogress=event=>{
+   update({status:'uploading',progress:Math.min(end,offset+event.loaded)/file.size})
+  }
+  xhr.upload.onload=()=>{
+   if(end===file.size)update({status:'preparing'})
+  }
   xhr.onload=()=>{
-   if(xhr.status===202) resolve()
+   if(xhr.status===202){
+    if(file.size>chunkSize && (xhr.response?.received!==end || xhr.response?.accepted!==(end===file.size))){
+     reject(Error('Upload incomplete. Please try again.'))
+    }else resolve()
+   }
    else reject(Error(xhr.response?.detail||'Upload failed. Please try again.'))
   }
   xhr.onerror=()=>reject(Error('Upload interrupted. Check your connection.'))
   xhr.onabort=()=>reject(new DOMException('Upload cancelled','AbortError'))
   xhr.onloadend=()=>signal.removeEventListener('abort',abort)
   signal.addEventListener('abort',abort,{once:true})
-  xhr.send(file)
- })
+  xhr.send(file.slice(offset,end))
+ })}
 }
 
 const reviewType='application/vnd.ubms.review'
@@ -94,7 +109,7 @@ async function readReview(reader:ReadableStreamDefaultReader<Bytes>,first:Bytes,
  return {result,url:URL.createObjectURL(data.slice(0,videoEnd,'video/mp4')),plume:data.slice(videoEnd,maskEnd,'application/zip')}
 }
 
-async function streamReview(base:string,signal:AbortSignal,update:Update):Promise<Review|undefined>{
+async function streamReview(base:string,signal:AbortSignal,update:Update):Promise<Review|undefined|'resume'>{
  const res=await fetch(base,{signal,headers:{Accept:reviewType}})
  if(!res.ok||!res.body||!res.headers.get('Content-Type')?.startsWith(reviewType))return
  const reader=res.body.getReader()
@@ -114,7 +129,8 @@ async function streamReview(base:string,signal:AbortSignal,update:Update):Promis
     const line=partial+decoder.decode(value.subarray(pos,newline))
     partial=''
     pos=newline+1
-    const state=JSON.parse(line) as JobState & {sizes?:number[]}
+    const state=JSON.parse(line) as JobState & {sizes?:number[];resume?:boolean}
+    if(state.resume)return 'resume'
     if(state.status==='failed')return
     if(state.status==='complete'){
      if(!state.sizes)return
@@ -132,8 +148,12 @@ export async function analyse(id:string,file:File,settings:Settings,signal:Abort
  const base='/api/jobs/'+id
  try{
   await upload(base,file,settings,signal,update)
-  const review=await streamReview(base,signal,update).catch(()=>{signal.throwIfAborted()})
-  if(review)return review
+  for(;;){
+   const review=await streamReview(base,signal,update).catch(()=>{signal.throwIfAborted()})
+   if(review==='resume')continue
+   if(review)return review
+   break
+  }
   // A disrupted stream can resume via the original API. Never repeat the upload.
   for(;;){
    const state:JobState=await (await checked(await fetch(base,{signal}))).json()

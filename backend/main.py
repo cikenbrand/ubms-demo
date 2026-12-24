@@ -1,5 +1,6 @@
 """One process, one inference worker. All job state and media are volatile."""
 import asyncio
+import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -16,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .analysis import MAX_BYTES, Options, analyse
+from .analysis import Options, analyse
 from .detectors import NAME, ROOT, device_name
 
 WEB = ROOT / 'frontend/dist'
@@ -40,6 +41,10 @@ class Job:
     files: dict = field(default_factory=dict)
     error: str = ''
     source: bytes = b''
+    upload: io.BytesIO = field(default_factory=io.BytesIO)
+    total: int | None = None
+    writing: bool = False
+    options: Options | None = None
 
 
 class Stopped(Exception):
@@ -93,6 +98,7 @@ def discard(jobs,key):
     job = jobs.pop(key,None)
     if job:
         job.cancel.set()
+        job.upload.close()
         job.source = b''
         job.files.clear()
 
@@ -164,29 +170,53 @@ async def submit(key:str,request:Request):
     except ValidationError:
         raise HTTPException(422,'Check the analysis settings.')
     jobs = app.state.jobs
-    if key in jobs:
-        raise HTTPException(409,'This analysis has already started.')
-    if len(jobs)>=MAX_JOBS:
-        raise HTTPException(429,'The analysis queue is full. Please try again shortly.')
-    job = jobs[key] = Job()
+    # Without both headers the original single-request API still works.
+    offset = request.headers.get('x-upload-offset')
+    total = request.headers.get('x-upload-total')
+    if offset is None and total is None:
+        offset = 0
+    elif not all(re.fullmatch('[0-9]{1,16}',v or '') for v in (offset,total)):
+        raise HTTPException(400,'Invalid upload range.')
+    else:
+        offset, total = int(offset), int(total)
+        if total<16 or offset>=total:
+            raise HTTPException(400,'Invalid upload range.')
+    if offset:
+        job = get_job(key)
+        if (job.status!='receiving' or job.writing or job.total!=total or
+                job.options!=options or job.upload.tell()!=offset):
+            raise HTTPException(409,'Unexpected upload position or settings.')
+    else:
+        if key in jobs:
+            raise HTTPException(409,'This analysis has already started.')
+        if len(jobs)>=MAX_JOBS:
+            raise HTTPException(429,'The analysis queue is full. Please try again shortly.')
+        job = jobs[key] = Job(total=total,options=options)
+    job.writing = True
     try:
-        buf = bytearray()
         async for chunk in request.stream():
             if job.cancel.is_set():
                 raise HTTPException(410,'Upload cancelled.')
-            if len(buf)+len(chunk)>MAX_BYTES:
-                raise HTTPException(413,'Choose a video up to 50 MB.')
+            if total is not None and job.upload.tell()+len(chunk)>total:
+                raise HTTPException(422,'Upload exceeds declared size.')
             job.seen = time.monotonic()
-            buf.extend(chunk)
-        if len(buf)<16:
+            job.upload.write(chunk)
+        received = job.upload.tell()
+        if received==offset or (total is None and received<16):
             raise HTTPException(422,'Empty or incomplete file.')
-        job.source = bytes(buf)
+        if total is not None and received<total:
+            return {'accepted':False,'received':received}
+        job.source = job.upload.getvalue()
+        job.upload.close()
         job.status = 'queued'
         app.state.pool.submit(process,job,options)
-        return {'accepted':True}
+        return {'accepted':True,'received':received}
     except BaseException:
-        discard(jobs,key)
+        if jobs.get(key) is job:
+            discard(jobs,key)
         raise
+    finally:
+        job.writing = False
 
 
 def snapshot(job):
@@ -198,6 +228,7 @@ async def updates(job, include_review=False):
     # A connected viewer keeps the job alive. Send a heartbeat while the model
     # is loading and stop on completion, cancellation or client disconnect.
     previous = None
+    started = time.monotonic()
     sent = 0
     while not job.cancel.is_set():
         now = time.monotonic()
@@ -214,6 +245,11 @@ async def updates(job, include_review=False):
                         return
                     job.seen = time.monotonic()
                     yield data[offset:offset+256*1024]
+            return
+        # Renew the cloud request and its ownership lease during long analyses.
+        if include_review and state['status']!='failed' and now-started>=60:
+            job.seen = now
+            yield json.dumps(dict(state,resume=True))+'\n'
             return
         if state!=previous or now-sent>=5:
             job.seen = sent = now

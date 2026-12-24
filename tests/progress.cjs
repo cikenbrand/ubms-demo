@@ -5,7 +5,7 @@ const {readFileSync}=require('node:fs')
 const {setTimeout:delay}=require('node:timers/promises')
 const {chromium}=require('../frontend/node_modules/playwright')
 
-let uploads=0,closes=0,polls=0
+let uploads=0,closes=0,polls=0,resumed=false
 const report={options:{},frames:[{time:0,hits:[]}],tracks:[],review_fps:30,width:320,height:180}
 const server=createServer(async (req,res)=>{
   const url=req.url
@@ -35,6 +35,10 @@ const server=createServer(async (req,res)=>{
       res.write('"phase_progress":0.25}\n')
       await delay(350)
       if(uploads===3){
+        if(!resumed){
+          resumed=true
+          return res.end('{"status":"analysing","resume":true}\n')
+        }
         const json=Buffer.from(JSON.stringify(report))
         res.write('{"status":"rendering","phase_progress":0.75,"frames":8}\n')
         await delay(400)
@@ -101,6 +105,7 @@ async function test(){
     await meter('Uploading video',100)
     await meter('Loading results')
     await page.getByRole('heading',{name:'Summary'}).waitFor()
+    assert.equal(resumed,true)
     assert.equal(uploads,3)
     assert.equal(closes,3)
     assert.equal(polls,2)

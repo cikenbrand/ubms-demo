@@ -1,4 +1,5 @@
 """In-memory API regression checks. No recordings or network service required."""
+import asyncio
 import csv
 from contextlib import ExitStack
 import io
@@ -16,7 +17,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from backend import main
-from backend.analysis import Options, analyse, add_stream
+from backend.analysis import Options, analyse, add_stream, frames, inspect_video
 from backend.detectors import mask_hit
 from backend.hybrid import Hybrid, Plumes, reef_support
 
@@ -25,12 +26,12 @@ URL = '/api/jobs/'+KEY
 HEADERS = {'X-UBMS':'demo'}
 
 
-def clip():
+def clip(count=4):
     buf = io.BytesIO()
     with av.open(buf, 'w', format='mp4') as video:
         stream = video.add_stream('libx264',rate=10)
         stream.width,stream.height,stream.pix_fmt = 320,180,'yuv420p'
-        for i in range(4):
+        for i in range(count):
             frame = np.full((180,320,3),(154,76,36),np.uint8)
             cv.circle(frame,(100+i,100-i),12,(240,250,255),-1)
             avframe = av.VideoFrame.from_ndarray(frame,format='bgr24')
@@ -311,12 +312,64 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(stopped.wait(1))
         self.assertEqual(self.client.get(URL).status_code,404)
 
+    def test_review_renews_without_restarting_analysis(self):
+        async def run():
+            job=main.Job(status='analysing',frames=1200)
+            with patch.object(main,'time') as clock:
+                clock.monotonic.side_effect=[1,62]
+                lines=[json.loads(line) async for line in main.updates(job,include_review=True)]
+            self.assertTrue(lines[0]['resume'])
+            self.assertEqual(job.seen,62)
+            self.assertFalse(job.cancel.is_set())
+            job.files={name:b'data' for name in main.REVIEW_FILES}
+            job.status='complete'
+            parts=[part async for part in main.updates(job,include_review=True)]
+            self.assertEqual(json.loads(parts[0])['frames'],1200)
+            self.assertEqual(b''.join(parts[1:]),b'data'*3)
+        asyncio.run(run())
+
+    def test_long_video(self):
+        data=clip(901)
+        meta=inspect_video(data)
+        self.assertGreater(meta['duration'],30)
+        self.assertEqual(meta['frame_count'],901)
+        self.assertEqual(sum(1 for _ in frames(data)),901)
+
+    def test_multipart_video(self):
+        part=b'a'*(16*1024**2)
+        total=4*len(part)+1
+        def send(offset,body):
+            return self.client.post(URL,content=body,headers={
+                'X-Upload-Offset':str(offset),'X-Upload-Total':str(total)})
+        with patch('backend.main.analyse',return_value={}) as process:
+            self.assertEqual(send(1,b'b').status_code,404)
+            for n in range(4):
+                self.assertEqual(send(n*len(part),part).json(),{'accepted':False,'received':(n+1)*len(part)})
+                self.assertEqual(send(1,b'x').status_code,409)
+                self.assertEqual(self.client.get(URL).json()['status'],'receiving')
+                process.assert_not_called()
+            self.assertEqual(send(total-1,b'b').json(),{'accepted':True,'received':total})
+            self.assertEqual(self.wait()['status'],'complete')
+            process.assert_called_once()
+            data=process.call_args.args[0]
+            self.assertEqual((len(data),data[-2:]),(total,b'ab'))
+            self.assertEqual(send(total-1,b'b').status_code,409)
+
+    def test_incomplete_upload(self):
+        headers={'X-Upload-Offset':'0','X-Upload-Total':'17'}
+        self.assertEqual(self.client.post(URL,content=b'a'*18,headers=headers).status_code,422)
+        self.assertFalse(main.app.state.jobs)
+        self.assertEqual(self.client.post(URL,content=b'a'*16,headers=headers).status_code,202)
+        job=main.app.state.jobs[KEY]
+        self.client.post(URL+'/close')
+        self.assertTrue(job.upload.closed)
+        headers['X-Upload-Offset']='16'
+        self.assertEqual(self.client.post(URL,content=b'b',headers=headers).status_code,404)
+
     def test_limits_and_errors(self):
         for contents,headers,expected in [(b'',{},422),(b'a'*32,{'X-Options':'{"minimum":0}'},422),
                 (b'a'*32,{'Sec-Fetch-Site':'cross-site'},403)]:
             self.assertEqual(self.client.post(URL,content=contents,headers=headers).status_code,expected)
-        with patch('backend.main.MAX_BYTES',24):
-            self.assertEqual(self.client.post(URL,content=b'a'*25).status_code,413)
         self.assertFalse(main.app.state.jobs)
         self.assertEqual(self.client.post(URL,content=b'0'*2048).status_code,202)
         self.assertEqual(self.wait()['status'],'failed')

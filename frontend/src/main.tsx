@@ -106,7 +106,6 @@ function App(){
  }
  function choose(file?:File){
   if(!file||busy)return
-  if(file.size>50*1024*1024)return setNotice({title:'Video too large',message:'The maximum file size is 50 MB.'})
   if(!/\.(mp4|mov|mkv|avi|webm)$/i.test(file.name))return setNotice({title:'Unsupported format',message:'Choose an MP4, MOV, MKV, AVI or WebM file.'})
   if(file.size<16)return setNotice({title:'Invalid video',message:'The file is empty or incomplete.'})
   clear()
@@ -114,10 +113,6 @@ function App(){
  }
  function metadata(width:number,height:number,t:number){
   const duration=Number.isFinite(t)?t:0
-  if(duration>30.001){
-   clear()
-   return setNotice({title:'Video too long',message:'Choose a clip up to 30 seconds long.'})
-  }
   if(width*height>4194304||Math.max(width,height)>4096){
    clear()
    return setNotice({title:'Resolution too high',message:'Use up to 4 megapixels per frame and 4,096 pixels per side.'})

@@ -19,9 +19,9 @@ def check():
     import cv2
     import numpy as np
     from backend.analysis import Options, analyse
-    from backend.main import MAX_JOBS
+    from backend.main import MAX_JOBS, PROCESS_SECONDS
 
-    assert MAX_JOBS == 1
+    assert MAX_JOBS == 1 and PROCESS_SECONDS == 0
     for width, height, frames in ((1920, 1080, 13), (640, 480, 3), (1280, 720, 8)):
         video = io.BytesIO()
         with av.open(video, 'w', format='mp4') as out:

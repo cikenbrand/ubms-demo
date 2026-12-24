@@ -40,8 +40,11 @@ export class DemoGate extends DurableObject {
   permit(owner,start) {
     const now=Date.now()
     const row=this.sql.exec('SELECT owner,until FROM quota WHERE n=1').one()
-    if(!start) return row.owner===owner && row.until>now ? 200 : 404
-    if(row.until>now) return 409
+    if(start && row.until>now) return 409
+    if(!start){
+      if(row.owner!==owner || row.until<=now) return 404
+      if(row.until-now>240000) return 200
+    }
     this.sql.exec('UPDATE quota SET owner=?,until=? WHERE n=1',owner,now+300000)
     return 200
   }
@@ -91,12 +94,21 @@ async function handle(req,env) {
   const [,job,part]=route
   const start=post && !part, close=part==='close'
   if((close && !post) || (post && part && !close)) return fail(405,'Method unavailable.')
-  if(start && (req.headers.get('X-UBMS')!=='demo'||length<16||length>50*1024**2)) return fail(413,'Choose a video up to 50 MB.')
+  const offset=req.headers.get('X-Upload-Offset')
+  const total=req.headers.get('X-Upload-Total')
+  const multipart=offset!==null || total!==null
+  if(start){
+    if(req.headers.get('X-UBMS')!=='demo'||length<1) return fail(400,'Invalid upload.')
+    if(multipart && (!/^\d{1,16}$/.test(offset)||!/^\d{1,16}$/.test(total)||
+        !Number.isSafeInteger(Number(total))||Number(offset)+length>Number(total))) return fail(400,'Invalid upload range.')
+    if((multipart?Number(total):length)<16) return fail(422,'Empty or incomplete file.')
+  }
   if(!/^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.modal\.run$/.test(env.MODAL_URL) || !env.MODAL_KEY || !env.MODAL_SECRET) {
     return fail(503,'Analysis offline.')
   }
   const owner=await hash(session+job)
-  const access=await gate.permit(owner,start)
+  const first=start && !Number(offset)
+  const access=await gate.permit(owner,first)
   if(access===404) return close?new Response(null,{status:204}):fail(404,'Session ended.')
   if(access===409) return fail(409,'Another analysis is in progress.')
   if(access!==200) return fail(503,'Analysis service unavailable.')
@@ -106,6 +118,10 @@ async function handle(req,env) {
     headers.set('Accept',accept)
   }
   if(start){
+    if(multipart){
+      headers.set('X-Upload-Offset',offset)
+      headers.set('X-Upload-Total',total)
+    }
     headers.set('X-UBMS','demo')
     headers.set('X-Options',req.headers.get('X-Options')||'{}')
     headers.set('Content-Type','application/octet-stream')
@@ -115,7 +131,7 @@ async function handle(req,env) {
     response=await fetch(env.MODAL_URL+path,{method:req.method,headers,redirect:'manual',
       body:start?req.body:undefined,cache:'no-store'})
   } finally {
-    if(close || (start && !response?.ok)) await gate.release(owner)
+    if(close || (first && !response?.ok)) await gate.release(owner)
   }
   if(response.status>=300 && response.status<400) return fail(504,'Analysis service timed out.')
   if([401,403].includes(response.status)||response.status>=500) return fail(503,'Analysis service unavailable.')

@@ -19,10 +19,7 @@ from .detectors import NAME, load_detector
 from .tracker import Tracker
 from .hybrid import Plumes
 
-MAX_SECONDS = 30
-MAX_BYTES = 50 * 1024**2
 MAX_PIXELS = 4_194_304
-MAX_FRAMES = 900
 
 
 class Options(BaseModel):
@@ -58,10 +55,10 @@ def inspect_video(path):
     with open_video(path) as source:
         stream = source.streams.video[0]
         duration = float(stream.duration*stream.time_base) if stream.duration else source.duration/av.time_base if source.duration else None
-        if not duration or not 0<duration<=MAX_SECONDS+.001:
-            raise ValueError('Select a clip with a readable duration of up to 30 seconds.')
-        if not 0<fps_of(stream)<=120 or duration*fps_of(stream)>MAX_FRAMES+.5:
-            raise ValueError('Use up to 900 frames at 120 fps or less.')
+        if not duration or duration<=0:
+            raise ValueError('Select a video with a readable duration.')
+        if not 0<fps_of(stream)<=120:
+            raise ValueError('Use a video at 120 fps or less.')
         if stream.width*stream.height>MAX_PIXELS:
             raise ValueError('Use a video up to 4 megapixels per frame.')
         f = next(source.decode(stream))
@@ -80,8 +77,6 @@ def frames(path):
         t0 = stream.start_time or 0
         for n,frame in enumerate(source.decode(stream)):
             t = float((frame.pts-t0)*stream.time_base) if frame.pts is not None else n/fps
-            if n>=MAX_FRAMES or t>MAX_SECONDS+.001:
-                raise ValueError('Video exceeds the frame or duration limit.')
             yield max(t,0.),frame
 
 
@@ -237,7 +232,9 @@ def _run(source, meta, opts, net, info, progress, started, batch_size, engines):
     series = defaultdict(list)
     separated = defaultdict(int)
     with ExitStack() as outer:
-        plumes = Plumes(outer,masks,packed=review_only)
+        # Use compressed PNG staging for longer jobs to reduce peak RAM.
+        packed = review_only and ((w*h+7)//8)*meta['frame_count'] <= 512*1024**2
+        plumes = Plumes(outer,masks,packed=packed)
         with ExitStack() as stack:
             write = add_stream(stack,review,ow,oh,rate)
             for i,t,frame,hits,mask in _detected_frames(source,meta,opts,net,progress,batch_size,engines):

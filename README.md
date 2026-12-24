@@ -1,36 +1,80 @@
 # UBMS · Underwater Bubble Measurement System
 
-Upload a short underwater video, run V5.1 Hybrid and inspect bubble tracks, projected diameters and plume coverage. The web interface and inference service run together. There is no recording library or sample footage. Bring your own clip.
+Upload an underwater video, run V5.1 Hybrid and inspect bubble tracks, projected diameters and plume coverage. The web interface and inference service run together. There is no recording library or sample footage. Bring your own clip.
 
-## Run with Docker Compose
+## Docker quick start
 
-Use Docker with Linux containers and Docker Compose v2. The first build downloads the dependencies. CPU inference is the default and can take longer than the recording. Start with a short MP4.
+Start [Docker Desktop](https://docs.docker.com/compose/install/) in Linux container mode, or use Docker Engine with the Compose plugin. Install [Git](https://git-scm.com/downloads) for the GitHub command below. The CPU image includes the web app, inference service and all three model files. You don't need a GPU, API key or separate Python or Node.js installation.
+
+### Run directly from GitHub
+
+Paste this command into PowerShell, Terminal or a Linux shell. [Compose fetches the repository](https://docs.docker.com/reference/cli/docker/compose/#using-a-git-repository) and builds the image locally. If you already have the source, [run it from the project folder](#build-from-a-local-folder).
 
 ```sh
-git clone https://github.com/cikenbrand/ubms-demo.git
+docker compose -p ubms-demo -f https://github.com/cikenbrand/ubms-demo.git up -d --build --wait
+```
+
+If Compose asks about `UBMS_PORT`, press **Enter** to accept `8080`. The first build needs internet access and may take several minutes. Once the command finishes successfully, open **[http://127.0.0.1:8080](http://127.0.0.1:8080)**.
+
+Drop in a short H.264 MP4, keep the default settings and select **Start**. A few seconds of footage is enough for a first test. CPU processing can take longer than the video itself.
+
+| Task | Command |
+| --- | --- |
+| Stop the demo | `docker compose -p ubms-demo stop` |
+| Start it again without rebuilding | `docker compose -p ubms-demo start` |
+| Check the container status | `docker compose -p ubms-demo ps` |
+| Read the last 50 log lines | `docker compose -p ubms-demo logs --tail 50` |
+| Remove the container and network | `docker compose -p ubms-demo down` |
+
+### Build from a local folder
+
+Use this route if your version of Compose doesn't recognise the GitHub URL or you want to change the port. If you already have the source, open the folder containing `compose.yaml` and run only the last command.
+
+```sh
+git clone --depth 1 https://github.com/cikenbrand/ubms-demo.git
 cd ubms-demo
-docker compose up --build
+docker compose up -d --build --wait
 ```
 
-Open [http://127.0.0.1:8080](http://127.0.0.1:8080). To change the host port, copy `.env.example` to `.env` and edit `UBMS_PORT`. Stop the app with `docker compose down` from the project folder.
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080). If port 8080 is busy, set `UBMS_PORT=18080` in a file named `.env` next to `compose.yaml`. Run the last command again and open [http://127.0.0.1:18080](http://127.0.0.1:18080). Run `docker compose down` in that folder when finished.
 
-For a machine with a compatible NVIDIA driver and GPU support enabled in Docker, use the CUDA override.
+To build ahead of a presentation, run `docker compose build` in the project folder. Start the prepared image later with `docker compose up -d --no-build --wait`.
+
+<details>
+<summary>Build and run with Docker only, without Compose</summary>
+
+From the folder containing `Dockerfile`, run the following commands instead of the Compose commands.
 
 ```sh
-docker compose -f compose.yaml -f compose.gpu.yaml up --build
+docker build --load -t ubms-demo:cpu .
+docker run --rm --init --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m -p 127.0.0.1:8080:8080 ubms-demo:cpu
 ```
 
-GPU mode uses the CUDA 12.8 PyTorch packages. The app falls back to CPU when CUDA is unavailable.
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080) when the server starts. Press **Ctrl+C** in the same terminal to stop it.
+
+</details>
+
+### Optional NVIDIA GPU
+
+From the local project folder, use the CUDA override if Docker has [NVIDIA GPU access](https://docs.docker.com/compose/how-tos/gpu-support/).
+
+```sh
+docker compose -f compose.yaml -f compose.gpu.yaml up -d --build --wait
+```
+
+Open [the health endpoint](http://127.0.0.1:8080/api/health) to check the model and device. The CUDA 12.8 build should report `"device":"GPU"`. If Docker cannot reserve an NVIDIA device, run the CPU build command above.
 
 ## Analyse a clip
 
-1. Select a file or drop it on the page. Use MP4, MOV, MKV, AVI or WebM. The limits are 50 MiB, 30 seconds, 900 frames, 120 fps, 4,194,304 pixels per frame and 4,096 pixels per side. H.264 MP4 is the easiest to preview. Some containers only play after analysis.
+1. Select a file or drop it on the page. Use MP4, MOV, MKV, AVI or WebM. There is no application cap on file size, duration or total frames. Use up to 120 fps, 4,194,304 pixels per frame and 4,096 pixels per side. H.264 MP4 is the easiest to preview. Some containers only play after analysis.
 2. Set a minimum equivalent diameter in source pixels. If a scale is available, enter pixels per millimetre or pause a preview and mark a known length with the ruler. Use a reference at the bubble depth. Leave calibration empty for pixel units.
 3. The demo analyses the full frame, including the edges and corners. It filters divers and nearby equipment and checks for reef textures. The reef filter applies a stricter highlight test when dark, textured regions with a blue cast cover at least 8% of the central image area. This can hide dim bubbles. Visible telemetry may produce false detections.
 4. Choose **Start**. Keep this tab open. The player shows bubble contours, track IDs, equivalent diameters and the plume automatically. Select a track to jump to its first observation. Where labels would overlap, click a contour to read its diameter.
 5. Choose **Stop** to cancel analysis and keep the current input. Use **×** beside the filename to clear the clip and results, then choose another video.
 
 ## Session lifetime
+
+Large uploads are sent in 16 MiB parts. The service keeps the full video and analysis in memory, so long recordings can exhaust the available RAM in Docker or the browser.
 
 The selected file stays in the tab until analysis starts. The client sends video bytes and settings to the local API without the original filename. Each run uses a new random identifier. The worker operates in memory, including video decoding, mask storage and exports. There is no media directory, database, browser storage or job listing. API responses use `Cache-Control: private, no-store`.
 
